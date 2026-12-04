@@ -56,10 +56,13 @@ SADECE aşağıdaki yapıda geçerli bir JSON nesnesi döndür. Başına veya so
 {
   "ozet": "Günün 1-2 cümlelik özeti",
   "antrenman": "Haftalık plandan seçilen antrenmanın adı veya null",
+  "dolu": [{"bas": "09:00", "bit": "17:00", "neden": "okul"}],
   "akis": [
     {"saat": "07:30", "aktivite": "Kahvaltı", "aciklama": "Yumurta, peynir, tam buğday ekmek (~30 g protein)", "tur": "ogun"}
   ]
 }
+- "dolu": Kullanıcının programından anladığın DOLU saat aralıkları ("20'ye kadar doluyum" = bit "20:00").
+  Antrenmanı bu aralıkların hiçbirinin İÇİNE koyma; antrenmanın başlangıcı en erken dolu aralığın bitişi olabilir.
 - "saat" her zaman 24 saatlik SS:DD biçiminde olsun (ör. "19:00").
 - "tur" şunlardan biri olsun: antrenman, ogun, supplement, uyku, su, diger.
 - Maddeleri saat sırasıyla yaz.
@@ -169,11 +172,47 @@ def plani_birlestir(eski, yeni, simdi):
     """Şu andan önceki maddeler eski plandan, sonrakiler yeni plandan gelir.
     Yapay zekâ geçmişi değiştirmeye kalksa bile kod geçmişi korur. Yeni maddeler "yeni" işaretiyle gösterilir."""
     gecmis = [m for m in eski["akis"] if m["saat"] < simdi]
-    gelecek = [dict(m, yeni=True) for m in yeni["akis"] if m["saat"] >= simdi]
+    # Eski planda aynı saatte aynı aktivite zaten varsa "yeni" sayılmaz; sadece gerçekten değişenler 🆕 olur
+    eskiler = {(m["saat"], m["aktivite"].lower()) for m in eski["akis"]}
+    gelecek = [dict(m, yeni=(m["saat"], m["aktivite"].lower()) not in eskiler)
+               for m in yeni["akis"] if m["saat"] >= simdi]
     if not gelecek:
         raise ValueError("Yeni planda şu andan sonrası için madde yok.")
-    return {**eski, "ozet": yeni["ozet"] or eski["ozet"], "akis": gecmis + gelecek,
-            "uyarilar": eski.get("uyarilar", [])}
+    birlesik = {**eski, "ozet": yeni["ozet"] or eski["ozet"], "akis": gecmis + gelecek,
+                "dolu": yeni["dolu"] or eski.get("dolu", []), "uyarilar": eski.get("uyarilar", [])}
+    cakisma_kontrolu(birlesik)
+    return birlesik
+
+
+def _saat(yazi):
+    """'19:00' -> time(19, 0). Bozuksa ValueError."""
+    return datetime.strptime(str(yazi).strip(), "%H:%M").time()
+
+
+def dolu_araliklari(veri):
+    """JSON'daki "dolu" listesini (baş, bit, neden) üçlülerine çevirir; bozuk olanları atlar."""
+    sonuc = []
+    for a in veri.get("dolu") or []:
+        try:
+            bas, bit = _saat(a["bas"]), _saat(a["bit"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if bas < bit:  # gece yarısını geçen aralıkları (ör. 23:00-01:00) şimdilik kontrol etmiyoruz
+            sonuc.append((bas, bit, str(a.get("neden", ""))))
+    return sonuc
+
+
+def cakisma_kontrolu(plan):
+    """Antrenman dolu bir saate denk geliyor mu? Geliyorsa ValueError: app.py Gemini'ye tekrar sorar.
+    Neden kodda? Yapay zekâ "20'ye kadar doluyum"u anlasa bile antrenmanı 19:00'a koyabiliyor.
+    Gemini'den hem planı hem de "anladığı dolu saatleri" istiyoruz; ikisi çelişirse kod yakalıyor."""
+    for m in plan["akis"]:
+        if m["tur"] != "antrenman":
+            continue
+        for bas, bit, neden in plan["dolu"]:
+            if bas <= m["saat"] < bit:
+                raise ValueError(f'Antrenman ({m["saat"]:%H:%M}) dolu saate denk geldi '
+                                 f'({bas:%H:%M}-{bit:%H:%M} {neden}).')
 
 
 def json_coz(metin, en_az=3):
@@ -207,7 +246,10 @@ def json_coz(metin, en_az=3):
         raise ValueError("Zaman çizelgesinde yeterli madde yok.")
 
     temiz.sort(key=lambda m: m["saat"])  # model sırayı karıştırsa bile kod saat sırasına dizer
-    return {"ozet": str(veri.get("ozet") or ""), "antrenman": veri.get("antrenman"), "akis": temiz}
+    plan = {"ozet": str(veri.get("ozet") or ""), "antrenman": veri.get("antrenman"), "akis": temiz,
+            "dolu": dolu_araliklari(veri)}
+    cakisma_kontrolu(plan)
+    return plan
 
 
 def guvenlik_kontrolu(plan, supplementler, yatis):
@@ -235,5 +277,6 @@ def guvenlik_kontrolu(plan, supplementler, yatis):
 def kaydedilebilir(plan):
     """time nesneleri JSON'a doğrudan yazılamaz; indirme için saatleri tekrar yazıya çeviririz."""
     return {"ozet": plan.get("ozet", ""), "antrenman": plan.get("antrenman"),
+            "dolu": [{"bas": f"{b:%H:%M}", "bit": f"{e:%H:%M}", "neden": n} for b, e, n in plan.get("dolu", [])],
             "akis": [{k: v for k, v in {**m, "saat": m["saat"].strftime("%H:%M")}.items() if k != "yeni"}
                      for m in plan["akis"]]}

@@ -24,14 +24,20 @@ st.set_page_config(page_title="Spor Başlangıç Asistanı", page_icon="💪", l
 
 # .env dosyasındaki anahtarı oku (anahtar kodda yazmıyor!)
 load_dotenv()
+# Test modu: .env'de TEST_MODU=1 varsa Gemini'ye hiç gitmeyiz, kota harcamadan hazır cevaplarla çalışırız.
+# Canlı sitede (Streamlit Cloud) bu ayar yok, yani orada her zaman gerçek Gemini kullanılır.
+TEST_MODU = os.getenv("TEST_MODU") == "1"
 api_anahtari = os.getenv("GEMINI_API_KEY")
-if not api_anahtari:
+if TEST_MODU:
+    from sahte_gemini import SahteIstemci  # sadece test modunda yüklenir
+    istemci = SahteIstemci()
+elif not api_anahtari:
     st.error("GEMINI_API_KEY bulunamadı. Proje klasöründe .env dosyası var mı?")
     st.stop()
-
-# timeout: Google 3 dk içinde cevap vermezse beklemeyi bırak (milisaniye cinsinden).
-# Bu süre Google'a da "en geç bu kadar sürede bitir" diye iletiliyor; uzun planlar için geniş tutuyoruz.
-istemci = genai.Client(api_key=api_anahtari, http_options=types.HttpOptions(timeout=180_000))
+else:
+    # timeout: Google 3 dk içinde cevap vermezse beklemeyi bırak (milisaniye cinsinden).
+    # Bu süre Google'a da "en geç bu kadar sürede bitir" diye iletiliyor; uzun planlar için geniş tutuyoruz.
+    istemci = genai.Client(api_key=api_anahtari, http_options=types.HttpOptions(timeout=180_000))
 
 
 @st.cache_resource  # sonucu hafızada tut, her tıklamada Google'a tekrar sorma
@@ -50,6 +56,19 @@ def model_adaylari(_istemci):
     return adaylar
 
 
+def kota_doldu(hata_metni):
+    """429 = "çok fazla istek". Ücretsiz planda her modelin dakikalık ve günlük bir istek sınırı (kota) var."""
+    return "429" in hata_metni or "RESOURCE_EXHAUSTED" in hata_metni
+
+
+def kota_hatasi(hata):
+    """Kota hatasını kullanıcının anlayacağı bir mesaja çevirir; başka hatalara dokunmaz."""
+    if hata is not None and kota_doldu(str(hata)):
+        return RuntimeError("Yapay zekânın ücretsiz kullanım hakkı şu an dolu. Dakikalık sınırsa 1-2 dakika sonra, "
+                            "günlük sınırsa yarın (genelde Türkiye saatiyle 11:00 civarı) tekrar dene.")
+    return hata
+
+
 def akis_baslat(mesaj, durum, deneme_sayisi=2, sistem=SISTEM_PROMPTU):
     """Cevabı parça parça (stream) almaya başlar.
     sistem: hangi sistem prompt'u kullanılacak. Varsayılanı haftalık plan prompt'u;
@@ -58,7 +77,7 @@ def akis_baslat(mesaj, durum, deneme_sayisi=2, sistem=SISTEM_PROMPTU):
     durum: ekranda ne olduğunu yazdığımız kutu."""
     son_hata = None
     dusuk_dusunme = True  # modelin "düşünme" süresini kısaltıp daha hızlı cevap almak için
-    for model in MODELLER[:3]:              # en fazla 3 farklı model
+    for model in MODELLER[:5]:              # en fazla 5 farklı model (lite'lar da dahil)
         for deneme in range(deneme_sayisi):  # her modelde 2 deneme
             durum.write(f"⏳ {model} deneniyor (deneme {deneme + 1})...")
             baslangic = time.time()
@@ -79,11 +98,13 @@ def akis_baslat(mesaj, durum, deneme_sayisi=2, sistem=SISTEM_PROMPTU):
                 if "400" in metin and "think" in metin.lower():  # model bu ayarı desteklemiyorsa ayarsız dene
                     dusuk_dusunme = False
                     continue
-                if any(k in metin for k in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "timed out", "Timeout")):
+                if kota_doldu(metin):  # bu modelin kotası bitti: beklemek işe yaramaz, hemen sıradaki modele geç
+                    break
+                if any(k in metin for k in ("503", "504", "UNAVAILABLE", "DEADLINE", "timed out", "Timeout")):
                     time.sleep(2 ** deneme * 2)  # 2 sn, sonra 4 sn
                     continue
                 raise  # başka bir hataysa (ör. anahtar yanlış) hemen bildir
-    raise son_hata
+    raise kota_hatasi(son_hata)
 
 
 def kelime_kelime(ilk_parca, akis):
@@ -100,6 +121,18 @@ def kelime_kelime(ilk_parca, akis):
                 time.sleep(0.004)  # kelime başına çok kısa bekleme: daktilo etkisi
 
 
+def cizelge_goster(plan):
+    """Zaman çizelgesini çizer: solda saat, sağda ne yapılacağı. İlk plan da toparlanmış plan da bunu kullanıyor."""
+    for madde in plan["akis"]:
+        with st.container(border=True):
+            c1, c2 = st.columns([1, 6])
+            c1.markdown(f'### {madde["saat"]:%H:%M}')
+            yeni = " 🆕" if madde.get("yeni") else ""  # "plan bozuldu" sonrası değişen maddeler
+            c2.markdown(f'{TUR_SIMGELERI[madde["tur"]]} **{madde["aktivite"]}**{yeni}')
+            if madde["aciklama"]:
+                c2.caption(madde["aciklama"])
+
+
 def json_iste(mesaj, durum, sistem=GUNLUK_PROMPTU, cozucu=json_coz, deneme_sayisi=3):
     """Gemini'den JSON cevap ister. akis_baslat'tan farkları:
     - Akış (stream) yok: JSON yarım gelirse okunamaz, o yüzden cevabın tamamını bekliyoruz.
@@ -108,12 +141,13 @@ def json_iste(mesaj, durum, sistem=GUNLUK_PROMPTU, cozucu=json_coz, deneme_sayis
     sistem + cozucu: hangi prompt'la soracağımız ve cevabı hangi fonksiyonla okuyacağımız. Böylece aynı fonksiyon
     hem günlük planı, hem antrenman günlerini, hem "plan bozuldu" planını isteyebiliyor."""
     son_hata = None
+    ilk_mesaj = mesaj
     ayarlar = types.GenerateContentConfig(
         system_instruction=sistem,
         temperature=0.4,  # daha düşük = daha tutarlı, kurallı cevap (JSON için iyi)
         response_mime_type="application/json",
     )
-    for model in MODELLER[:2]:
+    for model in MODELLER[:5]:
         for deneme in range(deneme_sayisi):
             durum.write(f"⏳ {model} deneniyor (deneme {deneme + 1})...")
             try:
@@ -121,22 +155,26 @@ def json_iste(mesaj, durum, sistem=GUNLUK_PROMPTU, cozucu=json_coz, deneme_sayis
                 sonuc = cozucu(cevap.text)
                 durum.write(f"✅ {model} geçerli bir cevap gönderdi.")
                 return sonuc
-            except ValueError as hata:  # JSON bozuk: tekrar sor
+            except ValueError as hata:  # JSON bozuk ya da kurala aykırı: hatayı söyleyerek tekrar sor
                 son_hata = hata
                 durum.write(f"⚠️ {hata} Tekrar soruluyor...")
+                # Aynı soruyu aynen sormak aynı hatayı getirebilir; neyin yanlış olduğunu ekliyoruz
+                mesaj = f"{ilk_mesaj}\n\nÖnceki cevabın reddedildi: {hata} Bu hatayı düzelterek tekrar yaz."
             except Exception as hata:
                 son_hata = hata
                 metin = str(hata)
                 durum.write(f"⚠️ {model}: {metin[:120]}")
-                if any(k in metin for k in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "timed out", "Timeout")):
+                if kota_doldu(metin):  # bu modelin kotası bitti: beklemek işe yaramaz, hemen sıradaki modele geç
+                    break
+                if any(k in metin for k in ("503", "504", "UNAVAILABLE", "DEADLINE", "timed out", "Timeout")):
                     time.sleep(2 ** deneme * 2)
                     continue
                 raise
-    raise son_hata
+    raise kota_hatasi(son_hata)
 
 
 try:
-    MODELLER = model_adaylari(istemci)
+    MODELLER = ["test (sahte Gemini)"] if TEST_MODU else model_adaylari(istemci)
 except Exception as hata:
     st.error(f"Model listesi alınamadı. API anahtarını kontrol et. Hata: {hata}")
     st.stop()
@@ -163,6 +201,9 @@ with st.sidebar:
     st.caption("🔒 Formdaki bilgiler plan hazırlamak için Google Gemini'ye gönderilir ve kaydedilmez. "
                "Kimliğini belli edecek bilgi yazma.")
     st.caption(f"🤖 Model: {MODELLER[0]}")
+    if TEST_MODU:
+        st.warning("🧪 Test modu açık: cevaplar hazır örnek, yapay zekâ kullanılmıyor. "
+                   "Kapatmak için .env'deki TEST_MODU satırını sil.")
 
 st.write("")
 
@@ -437,6 +478,7 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
                             gunluk["uyarilar"].append(f"Bu düzende yaklaşık {sure:.1f} saat uyuyorsun. "
                                                       "Toparlanma için 7-9 saat hedefle.")
                         hafiza.gunluk = gunluk
+                        hafiza.gunluk_revize = None  # yeni gün planı: eski toparlama silinir
                         hafiza.gunluk_yatis, hafiza.gunluk_supp = yatis, bugunku_supp  # "plan bozuldu" için lazım
                         hafiza.bugunku_index = gunler.index(bugunku) if bugunku else None
                         durum.update(label="Günün hazır ✅", state="complete", expanded=False)
@@ -448,6 +490,9 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
             gunluk = hafiza.gunluk
             if gunluk["ozet"]:
                 st.info(gunluk["ozet"])
+            if gunluk.get("dolu"):  # kullanıcı yapay zekânın neyi anladığını görsün, yanlışsa programı düzeltsin
+                st.caption("📌 Anladığım dolu saatlerin: " + ", ".join(
+                    f"{b:%H:%M}–{e:%H:%M}" + (f" ({n})" if n else "") for b, e, n in gunluk["dolu"]))
             if gunluk.get("antrenman"):
                 a1, a2 = st.columns([3, 1])
                 a1.caption(f'🏋️ Bugünkü antrenman: {gunluk["antrenman"]}')
@@ -459,14 +504,7 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
                         st.rerun()  # yukarıdaki form "en son yaptığın" kutusunu yeni değerle çizsin
             for uyari in gunluk["uyarilar"]:
                 st.warning(uyari)
-            for madde in gunluk["akis"]:  # zaman çizelgesi: solda saat, sağda ne yapılacağı
-                with st.container(border=True):
-                    c1, c2 = st.columns([1, 6])
-                    c1.markdown(f'### {madde["saat"]:%H:%M}')
-                    yeni = " 🆕" if madde.get("yeni") else ""  # "plan bozuldu" sonrası değişen maddeler
-                    c2.markdown(f'{TUR_SIMGELERI[madde["tur"]]} **{madde["aktivite"]}**{yeni}')
-                    if madde["aciklama"]:
-                        c2.caption(madde["aciklama"])
+            cizelge_goster(gunluk)
             # ── Plan bozuldu mu? Günün geri kalanını şimdiden itibaren yeniden planla ──
             st.markdown("#### 🔄 Plan bozuldu mu?")
             with st.form("bozulma_formu"):
@@ -484,24 +522,39 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
                 if not olay.strip(". "):
                     st.warning("Ne olduğunu seç ya da yaz.")
                 else:
+                    # Daha önce toparladıysan en son hali üzerine kur (gün içinde birden fazla kez bozulabilir)
+                    guncel = hafiza.get("gunluk_revize") or gunluk
                     with st.status("Günün yeniden planlanıyor... 🔄", expanded=True) as durum:
                         try:
-                            yeni = json_iste(bozulma_mesaji(gunluk, simdi, olay, hafiza.gunluk_supp), durum,
-                                             cozucu=lambda m: json_coz(m, en_az=1))
-                            birlesik = plani_birlestir(gunluk, yeni, simdi)  # geçmiş saatler korunur
-                            birlesik["uyarilar"] = list(dict.fromkeys(  # tekrar eden uyarıları at, sırayı koru
-                                gunluk["uyarilar"] + guvenlik_kontrolu(birlesik, hafiza.gunluk_supp, hafiza.gunluk_yatis)))
-                            hafiza.gunluk = birlesik
+                            # geçmiş saatler korunur; önceki toparlamanın 🆕 işaretleri silinir, sadece bu seferkiler kalır
+                            onceki = {**guncel, "akis": [{k: v for k, v in m.items() if k != "yeni"} for m in guncel["akis"]]}
+                            # Birleştirmeyi de "çözücü"nün içine koyduk: birleşik plan kurala aykırıysa
+                            # (ör. antrenman dolu saatte) ValueError çıkar ve Gemini'ye hatayı söyleyerek tekrar sorulur.
+                            birlesik = json_iste(bozulma_mesaji(guncel, simdi, olay, hafiza.gunluk_supp), durum,
+                                                 cozucu=lambda m: plani_birlestir(onceki, json_coz(m, en_az=1), simdi))
+                            birlesik["uyarilar"] = guvenlik_kontrolu(birlesik, hafiza.gunluk_supp, hafiza.gunluk_yatis)
+                            birlesik["olay"] = f"{simdi:%H:%M} · {olay}"
+                            hafiza.gunluk_revize = birlesik  # ilk plan üstte olduğu gibi kalır
                             durum.update(label="Günün toparlandı ✅", state="complete", expanded=False)
-                            st.rerun()  # yeni planı yukarıda göster
                         except Exception as hata:
                             durum.update(label="Yeniden planlanamadı", state="error")
                             st.error(f"Biraz sonra tekrar dene. Hata: {hata}")
 
+            revize = hafiza.get("gunluk_revize")
+            if revize:
+                st.markdown("#### ✅ Toparlanmış planın")
+                st.caption(f'Ne oldu: {revize["olay"]} · 🆕 işaretliler değişen maddeler. Üstteki ilk plan karşılaştırma için duruyor.')
+                if revize["ozet"]:
+                    st.info(revize["ozet"])
+                for uyari in revize["uyarilar"]:
+                    st.warning(uyari)
+                cizelge_goster(revize)
+
+            son_hal = revize or gunluk  # JSON ve indirme her zaman en güncel plan için
             with st.expander("🔍 Bu planın JSON hali (kodun gördüğü veri)"):
-                st.json(kaydedilebilir(gunluk))
+                st.json(kaydedilebilir(son_hal))
             st.download_button("⬇️ Günlük planı indir (JSON)",
-                               json.dumps(kaydedilebilir(gunluk), ensure_ascii=False, indent=2),
+                               json.dumps(kaydedilebilir(son_hal), ensure_ascii=False, indent=2),
                                file_name="gunluk-plan.json", mime="application/json")
 
     # Yapay zekâ unutsa bile uyarı her zaman görünsün diye kodla da ekliyoruz
