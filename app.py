@@ -1,3 +1,5 @@
+import datetime as dt  # tarih/saat işlemleri (Sürüm 2). "time" adı aşağıda bekleme için kullanıldığından kısaltma veriyoruz
+import json
 import os
 import re
 import time
@@ -10,6 +12,8 @@ from google.genai import types
 from hesaplamalar import makro_hesapla
 from supplementler import supplement_sec, alternatifler
 from prompts import SISTEM_PROMPTU, kullanici_mesaji_olustur
+from gunluk import (GUNLUK_PROMPTU, GUNLER, TEMPOLAR, TUR_SIMGELERI, gunluk_mesaj_olustur, json_coz,
+                    guvenlik_kontrolu, kaydedilebilir, uyku_suresi)
 
 
 st.set_page_config(page_title="Spor Başlangıç Asistanı", page_icon="💪", layout="wide")
@@ -73,6 +77,39 @@ def akis_baslat(mesaj, durum, deneme_sayisi=2):
                     time.sleep(2 ** deneme * 2)  # 2 sn, sonra 4 sn
                     continue
                 raise  # başka bir hataysa (ör. anahtar yanlış) hemen bildir
+    raise son_hata
+
+
+def json_plan_iste(mesaj, durum, deneme_sayisi=3):
+    """Günlük planı JSON olarak ister. akis_baslat'tan farkları:
+    - Akış (stream) yok: JSON yarım gelirse okunamaz, o yüzden cevabın tamamını bekliyoruz.
+    - response_mime_type="application/json": Gemini'ye "sadece JSON yaz" diyen ayar.
+    - Cevap bozuk JSON ise (json_coz ValueError verirse) aynı soruyu tekrar soruyoruz."""
+    son_hata = None
+    ayarlar = types.GenerateContentConfig(
+        system_instruction=GUNLUK_PROMPTU,
+        temperature=0.4,  # daha düşük = daha tutarlı, kurallı cevap (JSON için iyi)
+        response_mime_type="application/json",
+    )
+    for model in MODELLER[:2]:
+        for deneme in range(deneme_sayisi):
+            durum.write(f"⏳ {model} deneniyor (deneme {deneme + 1})...")
+            try:
+                cevap = istemci.models.generate_content(model=model, contents=mesaj, config=ayarlar)
+                plan = json_coz(cevap.text)
+                durum.write(f"✅ {model} geçerli bir plan gönderdi.")
+                return plan
+            except ValueError as hata:  # JSON bozuk: tekrar sor
+                son_hata = hata
+                durum.write(f"⚠️ {hata} Tekrar soruluyor...")
+            except Exception as hata:
+                son_hata = hata
+                metin = str(hata)
+                durum.write(f"⚠️ {model}: {metin[:120]}")
+                if any(k in metin for k in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "timed out", "Timeout")):
+                    time.sleep(2 ** deneme * 2)
+                    continue
+                raise
     raise son_hata
 
 
@@ -142,6 +179,7 @@ if gonder:  # sadece "Planımı oluştur"a basıldığı turda True
     hafiza.plan = None         # yapay zekânın yazdığı plan metni
     hafiza.plan_yaz = True     # bu turda yeni plan yazılsın mı?
     hafiza.liste_degisti = False
+    hafiza.gunluk = None       # Sürüm 2: bugünkü zaman çizelgesi
 
 if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
     profil, makrolar = hafiza.profil, hafiza.makrolar
@@ -240,6 +278,66 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
                 st.caption(f"Bu planı {kullanilan_model} hazırladı.")
             except Exception as hata:
                 st.error(f"Plan yazılırken bağlantı koptu, tekrar dene. Hata: {hata}")
+
+
+    # ───────────── Sürüm 2: Günlük planlama ─────────────
+    # Haftalık plan yazıldıktan sonra açılır; çünkü bugünkü antrenmanı o plandan seçiyoruz.
+    if hafiza.plan:
+        st.divider()
+        st.subheader("🗓️ Bugünü planla")
+        st.caption("Bugünkü programını yaz; antrenman, öğün ve supplement saatlerini senin gününe yerleştirelim.")
+        with st.form("gunluk_formu"):
+            g1, g2, g3 = st.columns(3)
+            bugun_no = dt.date.today().weekday()  # Pazartesi = 0 ... Pazar = 6
+            gun_adi = g1.selectbox("Bugün", GUNLER, index=bugun_no)
+            uyanis = g2.time_input("Uyanış saatin", dt.time(7, 30))
+            yatis = g3.time_input("Yatış saatin", dt.time(23, 30))
+            program = st.text_area("Bugünkü programın", placeholder="Örn: 9-17 okul, 19'da boşum, 21'de arkadaşlarla buluşma")
+            t1, t2 = st.columns(2)
+            antrenman_var = t1.radio("Bugün antrenman var mı?", ["Evet", "Hayır, dinlenme günü"], horizontal=True) == "Evet"
+            tempo = t2.radio("Bugün nasılsın?", TEMPOLAR, horizontal=True)
+            gunluk_gonder = st.form_submit_button("🗓️ Günümü planla", use_container_width=True)
+
+        if gunluk_gonder:
+            if not program.strip():
+                st.warning("Önce bugünkü programını yaz (ör. 9-17 okul).")
+            else:
+                sure = uyku_suresi(yatis, uyanis)
+                with st.status("Günün planlanıyor... 🗓️", expanded=True) as durum:
+                    try:
+                        mesaj = gunluk_mesaj_olustur(profil, makrolar, supplementler, hafiza.plan, gun_adi,
+                                                     program.strip(), uyanis, yatis, antrenman_var, tempo)
+                        gunluk = json_plan_iste(mesaj, durum)
+                        gunluk["uyarilar"] = guvenlik_kontrolu(gunluk, supplementler, yatis)
+                        if sure < 7:
+                            gunluk["uyarilar"].append(f"Bu düzende yaklaşık {sure:.1f} saat uyuyorsun. "
+                                                      "Toparlanma için 7-9 saat hedefle.")
+                        hafiza.gunluk = gunluk
+                        durum.update(label="Günün hazır ✅", state="complete", expanded=False)
+                    except Exception as hata:
+                        durum.update(label="Günlük plan oluşturulamadı", state="error")
+                        st.error(f"Biraz sonra tekrar dene. Hata: {hata}")
+
+        if hafiza.get("gunluk"):
+            gunluk = hafiza.gunluk
+            if gunluk["ozet"]:
+                st.info(gunluk["ozet"])
+            if gunluk.get("antrenman"):
+                st.caption(f'🏋️ Bugünkü antrenman: {gunluk["antrenman"]}')
+            for uyari in gunluk["uyarilar"]:
+                st.warning(uyari)
+            for madde in gunluk["akis"]:  # zaman çizelgesi: solda saat, sağda ne yapılacağı
+                with st.container(border=True):
+                    c1, c2 = st.columns([1, 6])
+                    c1.markdown(f'### {madde["saat"]:%H:%M}')
+                    c2.markdown(f'{TUR_SIMGELERI[madde["tur"]]} **{madde["aktivite"]}**')
+                    if madde["aciklama"]:
+                        c2.caption(madde["aciklama"])
+            with st.expander("🔍 Bu planın JSON hali (kodun gördüğü veri)"):
+                st.json(kaydedilebilir(gunluk))
+            st.download_button("⬇️ Günlük planı indir (JSON)",
+                               json.dumps(kaydedilebilir(gunluk), ensure_ascii=False, indent=2),
+                               file_name="gunluk-plan.json", mime="application/json")
 
     # Yapay zekâ unutsa bile uyarı her zaman görünsün diye kodla da ekliyoruz
     st.warning("⚠️ Bu bir sağlık tavsiyesi değildir. Yeni bir programa başlamadan önce bir uzmana danışın.")
