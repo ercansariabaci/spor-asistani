@@ -84,7 +84,7 @@ def _doldur(adaylar, secilenler, kalan, haric=()):
     haric: kullanıcının listeden çıkardığı ürün adları (bunlar tekrar önerilmez).
     """
     for urun in adaylar:
-        if urun in secilenler or urun["ad"] in haric:
+        if urun["ad"] in {u.get("kaynak", u["ad"]) for u in secilenler} or urun["ad"] in haric:
             continue
         secilen_gruplar = [u.get("grup") for u in secilenler]
         if urun.get("grup") and urun["grup"] in secilen_gruplar:  # ikinci protein tozu alma
@@ -102,11 +102,14 @@ def _doldur(adaylar, secilenler, kalan, haric=()):
     return kalan
 
 
-def supplement_sec(profil, makrolar, haric=(), eklenenler=()):
+def supplement_sec(profil, makrolar, haric=(), eklenenler=(), kullanilanlar=()):
     """Bütçeyi önem sırasına göre doldurur. Uygun değilse boş liste döner.
 
     haric: kullanıcının "Değiştir" ile çıkardığı ürünler (bir daha seçilmez).
     eklenenler: kullanıcının "yerine bu gelsin" diye kendi seçtiği ürünler (önce bunlar konur).
+    kullanilanlar: kullanıcının formda "zaten kullanıyorum" dediği katalog ürünleri. Listenin en başına
+        "kullaniliyor" işaretiyle konur ve bütçeden düşülür (her ay almaya devam edeceği için).
+        Aynı gruptan ikinci ürün önerilmez: whey kullanıyorsa ikinci bir protein tozu gelmez.
 
     1. tur: Sadece hedefe uygun ürünler (whey tam sığmazsa gün aşırı kullanımla).
     2. tur: Bütçenin %85'i dolmadıysa hedef şartını gevşetip seviyeye uygun diğer ürünlere bakar.
@@ -119,8 +122,11 @@ def supplement_sec(profil, makrolar, haric=(), eklenenler=()):
     hedef, seviye, salon = _profil_bilgisi(profil)
     butce = profil["bütçe"]
 
-    # Önce kullanıcının kendi seçtiği yedek ürünler
-    secilenler = [u for u in KATALOG if u["ad"] in eklenenler]
+    # Önce zaten kullandıkları (seviye/hedef şartı yok: ürünü zaten kullanıyor, biz sadece listeye katıyoruz).
+    # dict(u, kullaniliyor=True): ürünün kopyasını alıp yanına bir işaret ekler; katalogdaki asıl ürün değişmez.
+    secilenler = [dict(u, kullaniliyor=True) for u in KATALOG if u["ad"] in kullanilanlar and u["ad"] not in haric]
+    # Sonra kullanıcının "Değiştir" ile kendi seçtiği yedek ürünler
+    secilenler += [u for u in KATALOG if u["ad"] in eklenenler and u["ad"] not in kullanilanlar]
     kalan = butce - sum(u["aylik_tl"] for u in secilenler)
 
     kalan = _doldur([u for u in KATALOG if _uygun_mu(u, hedef, seviye, salon)], secilenler, kalan, haric)
@@ -136,7 +142,8 @@ def supplement_sec(profil, makrolar, haric=(), eklenenler=()):
     # 3. tur: Bütçe yüksekse whey konsantreyi izolata yükselt (daha saf, daha kolay sindirilir)
     if not yeterli():
         for i, urun in enumerate(secilenler):
-            if urun["ad"] == "Whey protein (konsantre)" and urun["ad"] not in eklenenler:
+            if (urun["ad"] == "Whey protein (konsantre)" and urun["ad"] not in eklenenler
+                    and not urun.get("kullaniliyor")):  # kullandığı ürünü kendiliğinden değiştirme
                 izolat = next(u for u in KATALOG if u["ad"].startswith("Whey izolat"))
                 fark = izolat["aylik_tl"] - urun["aylik_tl"]
                 if fark <= kalan and izolat["ad"] not in haric:  # izolatı çıkardıysa yükseltme

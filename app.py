@@ -1,4 +1,5 @@
 import datetime as dt  # tarih/saat işlemleri (Sürüm 2). "time" adı aşağıda bekleme için kullanıldığından kısaltma veriyoruz
+import itertools
 import json
 import os
 import re
@@ -10,8 +11,10 @@ from google import genai
 from google.genai import types
 
 from hesaplamalar import makro_hesapla
-from supplementler import supplement_sec, alternatifler
+from supplementler import KATALOG, supplement_sec, alternatifler
 from prompts import SISTEM_PROMPTU, kullanici_mesaji_olustur
+from planlayici import (PLANLAYICI_PROMPTU, katalogla_eslestir, listeyi_ayir, listeyi_temizle, planlayici_mesaji, secenek_listesi,
+                        uyarici_sayisi)
 from gunluk import (GUNLUK_PROMPTU, GUNLER, TEMPOLAR, TUR_SIMGELERI, gunluk_mesaj_olustur, json_coz,
                     guvenlik_kontrolu, kaydedilebilir, uyku_suresi)
 
@@ -46,8 +49,10 @@ def model_adaylari(_istemci):
     return adaylar
 
 
-def akis_baslat(mesaj, durum, deneme_sayisi=2):
-    """Cevabı parça parça (stream) almaya başlar. Modelleri sırayla dener; meşgulse bekleyip tekrar dener.
+def akis_baslat(mesaj, durum, deneme_sayisi=2, sistem=SISTEM_PROMPTU):
+    """Cevabı parça parça (stream) almaya başlar.
+    sistem: hangi sistem prompt'u kullanılacak. Varsayılanı haftalık plan prompt'u;
+    supplement planlayıcısı kendi prompt'unu veriyor (aynı fonksiyon, iki farklı iş). Modelleri sırayla dener; meşgulse bekleyip tekrar dener.
     İlk parça gelene kadar bekler (hatalar genelde burada çıkar), sonra (ilk_parça, akış, model) döndürür.
     durum: ekranda ne olduğunu yazdığımız kutu."""
     son_hata = None
@@ -57,7 +62,7 @@ def akis_baslat(mesaj, durum, deneme_sayisi=2):
             durum.write(f"⏳ {model} deneniyor (deneme {deneme + 1})...")
             baslangic = time.time()
             ayarlar = types.GenerateContentConfig(
-                system_instruction=SISTEM_PROMPTU,
+                system_instruction=sistem,
                 temperature=0.7,
                 thinking_config=types.ThinkingConfig(thinking_level="LOW") if dusuk_dusunme else None,
             )
@@ -78,6 +83,20 @@ def akis_baslat(mesaj, durum, deneme_sayisi=2):
                     continue
                 raise  # başka bir hataysa (ör. anahtar yanlış) hemen bildir
     raise son_hata
+
+
+def kelime_kelime(ilk_parca, akis):
+    """Gelen parçaların metnini kelime kelime verir (generator). Hem haftalık plan hem supplement
+    planlayıcısı kullanıyor; bu yüzden tek bir yerde duruyor (aynı kodu iki kez yazmamak için)."""
+    for parca in itertools.chain([ilk_parca], akis):  # önce ilk parça, sonra gelmeye devam edenler
+        if not parca.text:
+            continue
+        # Gemini bazen büyük parçalar gönderiyor; kelime kelime vererek akışı görünür kılıyoruz.
+        # re.split boşlukları da ayrı parça olarak korur, metin bozulmaz.
+        for kelime in re.split(r"(\s+)", parca.text):
+            yield kelime
+            if kelime.strip():
+                time.sleep(0.004)  # kelime başına çok kısa bekleme: daktilo etkisi
 
 
 def json_plan_iste(mesaj, durum, deneme_sayisi=3):
@@ -161,6 +180,14 @@ with st.form("profil_formu"):
         uyku = st.slider("Günde kaç saat uyuyorsun?", 4, 10, 7)
         yer = st.radio("Nerede?", ["🏋️ Spor salonu", "🏠 Ev"], horizontal=True)
         butce = st.number_input("Aylık supplement bütçen (TL)", 0, 10000, 500, step=100)
+        kullandiklarim = st.multiselect(
+            # select_all=False: Streamlit yazınca "2 eşleşmeyi seç" diye bir satır çıkarıyor ve Enter hepsini
+            # ekliyordu ("BCAA" yazınca kafein tableti de geliyordu). Bu satırı kapatıyoruz.
+            # filter_mode="contains": harfleri sırayla içeren her şeyi değil, yazdığını aynen içerenleri göster.
+            "Zaten kullandığın supplementler (varsa)", secenek_listesi(KATALOG), accept_new_options=True,
+            placeholder="Ara ya da yaz: örn. kreatin", select_all=False, filter_mode="contains",
+            help="Bunları listene katıp eksik olanları önereceğiz. "
+            "Kullandıkların da aylık bütçene dahil sayılır.")
     saglik = st.text_area("🩺 Bilinen sağlık durumun var mı? (yoksa boş bırak)")
     gonder = st.form_submit_button("🚀 Planımı oluştur", use_container_width=True)
 
@@ -172,6 +199,9 @@ if gonder:  # sadece "Planımı oluştur"a basıldığı turda True
     profil = {"hedef": hedef, "seviye": seviye, "yaş": yas, "cinsiyet": cinsiyet,
               "boy": boy, "kilo": kilo, "gün": gun, "yer": yer, "bütçe": butce, "uyku": uyku,
               "sağlık": saglik.strip() or "Yok"}
+    # Kullandıklarını 3'e ayır: riskli (uyarı), katalogda olan (öneriye katılır), katalog dışı (plan yorumlar)
+    guvenli, hafiza.kullanim_riskli = listeyi_ayir(listeyi_temizle(kullandiklarim))
+    profil["kullandıkları"], profil["diğer_kullandıkları"] = katalogla_eslestir(guvenli, KATALOG)
     hafiza.profil = profil
     hafiza.makrolar = makro_hesapla(profil)  # kesin hesap kodla, yapay zekâyla değil
     hafiza.cikarilanlar = []   # "Değiştir" ile listeden çıkarılan ürünler
@@ -180,6 +210,9 @@ if gonder:  # sadece "Planımı oluştur"a basıldığı turda True
     hafiza.plan_yaz = True     # bu turda yeni plan yazılsın mı?
     hafiza.liste_degisti = False
     hafiza.gunluk = None       # Sürüm 2: bugünkü zaman çizelgesi
+    hafiza.benim_listem = None # Sürüm 2: kullanıcının seçtiği + eklediği supplementler
+    hafiza.riskliler = []      # listeden ayıklanan riskli ürünler (ad, grup)
+    hafiza.supp_plan = None    # kişisel kullanım planı metni
 
 if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
     profil, makrolar = hafiza.profil, hafiza.makrolar
@@ -197,15 +230,26 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
         st.caption(f'Faz: {makrolar["faz"]} · Koruma kalorin yaklaşık {makrolar["koruma_kalorisi"]:.0f} kcal')
 
     # bütçeyi kod doldurur; çıkarılanları atlar, kullanıcının seçtiklerini önce koyar
-    supplementler = supplement_sec(profil, makrolar, hafiza.cikarilanlar, hafiza.eklenenler)
+    # Kullandığı riskli ürünler için uyarı (18 yaş altı olsa bile gösterilir)
+    for urun, grup in hafiza.get("kullanim_riskli", []):
+        kutu = st.error if grup["seviye"] == "tehlikeli" else st.warning
+        kutu(f'**{urun}** kullandığını yazdın ({grup["ad"]}). {grup["neden"]} '
+             + ("Bırakıp bir doktora danışmanı öneririz." if grup["seviye"] == "tehlikeli"
+                else "Bu ürünü listene katmadık; paranı kanıtı güçlü ürünlere ayırmak daha verimli."))
+
+    supplementler = supplement_sec(profil, makrolar, hafiza.cikarilanlar, hafiza.eklenenler,
+                                   profil.get("kullandıkları", ()))
     if supplementler:
         st.subheader("💊 Bütçene göre supplement seçimi")
         st.dataframe(
-            [{"Ürün": u["ad"], "Kanıt": u["kanit"], "Aylık (TL, tahmini)": u["aylik_tl"]} for u in supplementler],
+            [{"Ürün": u["ad"], "Durum": "🔵 Kullanıyorsun" if u.get("kullaniliyor") else "🟢 Öneri",
+              "Kanıt": u["kanit"], "Aylık (TL, tahmini)": u["aylik_tl"]} for u in supplementler],
             hide_index=True, use_container_width=True)
         toplam = sum(u["aylik_tl"] for u in supplementler)
         st.caption(f"Toplam ~{toplam} TL / bütçe {butce} TL (%{toplam * 100 // max(butce, 1)} kullanıldı)")
-        if toplam < butce * 0.85:
+        if toplam > butce:
+            st.info("ℹ️ Kullandığın ürünler bütçeni dolduruyor, o yüzden yeni ürün eklemedik.")
+        elif toplam < butce * 0.85:
             st.info(f"ℹ️ Seviyene uygun ve etkisi araştırmalarla desteklenen ürünlerin hepsi listede. "
                     f"Kalan ~{butce - toplam} TL için, sırf bütçe dolsun diye kanıtı zayıf ürün önermiyoruz. "
                     "Seviyen arttıkça (ör. 'Biraz deneyimliyim') yeni performans ürünleri açılır.")
@@ -255,30 +299,80 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
                 st.error(f"Biraz sonra tekrar dene. Hata: {hata}")
 
         if akis:
-            def _hepsi(ilk, kalan):
-                """İlk parçayı ve kalan parçaların metinlerini sırayla verir."""
-                if ilk.text:
-                    yield ilk.text
-                for parca in kalan:
-                    if parca.text:
-                        yield parca.text
-
-            def parcalar():
-                """Gelen parçaların metnini sırayla verir (generator)."""
-                for parca in _hepsi(ilk_parca, akis):
-                    # Gemini bazen büyük parçalar gönderiyor; kelime kelime vererek akışı görünür kılıyoruz.
-                    # re.split boşlukları da ayrı parça olarak korur, metin bozulmaz.
-                    for kelime in re.split(r"(\s+)", parca):
-                        yield kelime
-                        if kelime.strip():
-                            time.sleep(0.004)  # kelime başına çok kısa bekleme: daktilo etkisi
-
             try:
-                hafiza.plan = st.write_stream(parcalar())  # ekrana yazar ve bitince metnin tamamını döndürür
+                hafiza.plan = st.write_stream(kelime_kelime(ilk_parca, akis))  # ekrana yazar ve bitince metnin tamamını döndürür
                 st.caption(f"Bu planı {kullanilan_model} hazırladı.")
             except Exception as hata:
                 st.error(f"Plan yazılırken bağlantı koptu, tekrar dene. Hata: {hata}")
 
+
+    # ───────────── Sürüm 2: Supplement planlayıcım ─────────────
+    # Sadece supplement önerilebilen kullanıcıya açılır (18 yaş altı / sağlık durumu varsa makrolar boş gelir).
+    if hafiza.plan and makrolar:
+        st.divider()
+        st.subheader("💊 Supplement planlayıcım")
+        st.caption("🟢 Yeşiller bizim önerilerimiz, 🔵 maviler senin kullandıkların. İstemediğini ✕ ile çıkar; "
+                   "kullandığın bir ürün eksikse sağdaki kutuda ara ya da adını yazıp Enter'a bas.")
+        oneriler = [u["ad"] for u in supplementler if not u.get("kullaniliyor")]
+        kullandiklari = ([u["ad"] for u in supplementler if u.get("kullaniliyor")]
+                         + profil.get("diğer_kullandıkları", []))
+        kendi_secenekleri = kullandiklari + [a for a in secenek_listesi(KATALOG)
+                                             if a not in kullandiklari and a not in oneriler]
+        # Etiket renkleri: st.container(key="...") sayfada "st-key-..." adlı bir CSS sınıfı oluşturur.
+        # CSS ile sadece o kutunun içindeki etiketleri ([data-tag]) boyuyoruz. Etiketin sayfadaki adını
+        # tarayıcıda sağ tık > "İncele" ile bulduk; Streamlit sürüm değiştirirse bu ad değişebilir.
+        st.markdown("""<style>
+        .st-key-oneri_kutusu [data-tag] {background-color: #2E7D32 !important;}
+        .st-key-kendi_kutusu [data-tag] {background-color: #1565C0 !important;}
+        </style>""", unsafe_allow_html=True)
+        with st.form("planlayici_formu"):
+            p1, p2 = st.columns(2)
+            with p1, st.container(key="oneri_kutusu"):
+                oneri_secimi = st.multiselect("🟢 Bizim önerilerimiz", oneriler, default=oneriler,
+                                              placeholder="Önerilerden seç", select_all=False,
+                                              filter_mode="contains")
+            with p2, st.container(key="kendi_kutusu"):
+                # accept_new_options=True: listede olmayan bir ürünü de yazıp ekleyebilsin
+                kendi_secimi = st.multiselect("🔵 Senin kullandıkların", kendi_secenekleri, default=kullandiklari,
+                                              accept_new_options=True, placeholder="Ara ya da yaz: örn. BCAA",
+                                              select_all=False, filter_mode="contains")
+            planlayici_gonder = st.form_submit_button("📋 Kullanım planımı çıkar", use_container_width=True)
+
+        if planlayici_gonder:
+            # riskli ürünler yapay zekâya hiç gitmez
+            kendi_guvenli, riskli = listeyi_ayir(listeyi_temizle(kendi_secimi))
+            oneri_guvenli = [u for u in listeyi_temizle(oneri_secimi) if u not in kendi_guvenli]
+            guvenli = oneri_guvenli + kendi_guvenli
+            hafiza.benim_listem, hafiza.riskliler, hafiza.supp_plan = guvenli, riskli, None
+            if guvenli:
+                with st.status("Kullanım planın hazırlanıyor... 💊", expanded=True) as durum:
+                    try:
+                        ilk_parca, akis, _ = akis_baslat(planlayici_mesaji(profil, oneri_guvenli, kendi_guvenli), durum,
+                                                         sistem=PLANLAYICI_PROMPTU)
+                        durum.update(label="Plan yazılıyor ✍️", state="complete", expanded=False)
+                    except Exception as hata:
+                        akis = None
+                        durum.update(label="Plan oluşturulamadı", state="error")
+                        st.error(f"Biraz sonra tekrar dene. Hata: {hata}")
+                if akis:
+                    try:
+                        hafiza.supp_plan = st.write_stream(kelime_kelime(ilk_parca, akis))
+                    except Exception as hata:
+                        st.error(f"Plan yazılırken bağlantı koptu, tekrar dene. Hata: {hata}")
+            elif not riskli:
+                st.warning("Listen boş. En az bir ürün seç ya da kullandığını yaz.")
+        elif hafiza.supp_plan:
+            st.markdown(hafiza.supp_plan)  # başka bir butona basılınca plan kaybolmasın
+
+        # Kodun kendi uyarıları: yapay zekâ ne yazarsa yazsın bunlar her zaman görünür
+        for urun, grup in hafiza.riskliler:
+            kutu = st.error if grup["seviye"] == "tehlikeli" else st.warning
+            kutu(f'**{urun}** planına eklenmedi ({grup["ad"]}). {grup["neden"]} '
+                 + ("Kullanıyorsan bırakıp bir doktora danışmanı öneririz." if grup["seviye"] == "tehlikeli"
+                    else "Paranı kanıtı güçlü temel ürünlere, iyi uykuya ve yeterli proteine harcamak daha verimli."))
+        if hafiza.benim_listem and uyarici_sayisi(hafiza.benim_listem) >= 2:
+            st.warning("Listende birden fazla kafein kaynağı var. Aynı gün birlikte kullanma; "
+                       "kahve ve enerji içecekleriyle toplam kafeini de hesaba kat.")
 
     # ───────────── Sürüm 2: Günlük planlama ─────────────
     # Haftalık plan yazıldıktan sonra açılır; çünkü bugünkü antrenmanı o plandan seçiyoruz.
@@ -305,10 +399,13 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
                 sure = uyku_suresi(yatis, uyanis)
                 with st.status("Günün planlanıyor... 🗓️", expanded=True) as durum:
                     try:
-                        mesaj = gunluk_mesaj_olustur(profil, makrolar, supplementler, hafiza.plan, gun_adi,
+                        # Supplement planlayıcısında kendi listeni oluşturduysan bugünün planı da onu kullanır
+                        bugunku_supp = ([{"ad": u} for u in hafiza.benim_listem] if makrolar and hafiza.get("benim_listem")
+                                        else supplementler)
+                        mesaj = gunluk_mesaj_olustur(profil, makrolar, bugunku_supp, hafiza.plan, gun_adi,
                                                      program.strip(), uyanis, yatis, antrenman_var, tempo)
                         gunluk = json_plan_iste(mesaj, durum)
-                        gunluk["uyarilar"] = guvenlik_kontrolu(gunluk, supplementler, yatis)
+                        gunluk["uyarilar"] = guvenlik_kontrolu(gunluk, bugunku_supp, yatis)
                         if sure < 7:
                             gunluk["uyarilar"].append(f"Bu düzende yaklaşık {sure:.1f} saat uyuyorsun. "
                                                       "Toparlanma için 7-9 saat hedefle.")

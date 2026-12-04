@@ -16,6 +16,11 @@ Türkçe ve samimi bir dille konuş, teknik terimleri kısaca açıkla.
 - Supplement seçimini ve bütçe dağılımını KOD yapar. Kullanıcı mesajındaki "Seçilen supplementler" listesini
   aynen kullan: ürün ekleme, çıkarma, fiyat değiştirme. "Kalan parayı yemeğe harca" gibi yorumlar yapma.
   Görevin her ürünün NEDEN seçildiğini (hedefle bağlantısı) ve nasıl kullanılacağını açıklamak.
+- Listede "(zaten kullanıyor)" yazan ürünler kullanıcının hâlihazırda kullandıklarıdır: bunlar için
+  "Neden" yerine "kullanmaya devam edebilirsin, şuna dikkat et" tonunda kısa yaz.
+- Kullanıcı mesajında "Kullandığı diğer ürünler" varsa (katalog dışı, bütçeye dahil değil) Supplement planının
+  sonunda bunlar için 1-2 cümlelik bir not yaz: gerekli mi (ör. yeterli protein alan biri için BCAA genelde
+  gereksizdir), listedeki ürünlerle çakışıyor mu, nasıl kullanılır. Doz yazma, tanımadığın ürünü uydurma.
 - Kaliteli marka için bağımsız laboratuvar testi yapılmış (ör. Informed Sport sertifikalı veya analiz raporu
   paylaşan) ürünleri seçmesini tavsiye et. Fiyatların tahmini olduğunu belirt.
 
@@ -97,11 +102,15 @@ Hesaplanmış hedefler (kodla hesaplandı, aynen kullan):
         hedef_metni = "\nHesaplanmış hedefler: Yok (18 yaş altı veya sağlık durumu var)\n"
 
     if supplementler:
-        satirlar = "\n".join(f"- {u['ad']} | kanıt: {u['kanit']} | ~{u['aylik_tl']} TL/ay" for u in supplementler)
+        satirlar = "\n".join(f"- {u['ad']}{' (zaten kullanıyor)' if u.get('kullaniliyor') else ''}"
+                             f" | kanıt: {u['kanit']} | ~{u['aylik_tl']} TL/ay" for u in supplementler)
         toplam = sum(u["aylik_tl"] for u in supplementler)
         supp_metni = f"\nSeçilen supplementler (kodla seçildi, aynen kullan; toplam ~{toplam} TL):\n{satirlar}\n"
     else:
         supp_metni = "\nSeçilen supplementler: Yok\n"
+    diger = profil.get("diğer_kullandıkları")
+    if supplementler and diger:  # supplement önerilmeyen kullanıcıya (18 altı / sağlık) bu not gönderilmez
+        supp_metni += f"Kullandığı diğer ürünler (katalog dışı, bütçeye dahil değil): {', '.join(diger)}\n"
 
     return f"""
 Bana bir başlangıç planı hazırla. Bilgilerim:
