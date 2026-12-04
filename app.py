@@ -15,8 +15,9 @@ from supplementler import KATALOG, supplement_sec, alternatifler
 from prompts import SISTEM_PROMPTU, kullanici_mesaji_olustur
 from planlayici import (PLANLAYICI_PROMPTU, katalogla_eslestir, listeyi_ayir, listeyi_temizle, planlayici_mesaji, secenek_listesi,
                         uyarici_sayisi)
-from gunluk import (GUNLUK_PROMPTU, GUNLER, TEMPOLAR, TUR_SIMGELERI, gunluk_mesaj_olustur, json_coz,
-                    guvenlik_kontrolu, kaydedilebilir, uyku_suresi)
+from gunluk import (GUN_CIKAR_PROMPTU, GUNLUK_PROMPTU, GUNLER, TEMPOLAR, TUR_SIMGELERI, antrenman_bolumu,
+                    bozulma_mesaji, gunler_coz, gunluk_mesaj_olustur, guvenlik_kontrolu, json_coz, kaydedilebilir,
+                    plani_birlestir, siradaki_antrenman, uyku_suresi)
 
 
 st.set_page_config(page_title="Spor Başlangıç Asistanı", page_icon="💪", layout="wide")
@@ -99,14 +100,16 @@ def kelime_kelime(ilk_parca, akis):
                 time.sleep(0.004)  # kelime başına çok kısa bekleme: daktilo etkisi
 
 
-def json_plan_iste(mesaj, durum, deneme_sayisi=3):
-    """Günlük planı JSON olarak ister. akis_baslat'tan farkları:
+def json_iste(mesaj, durum, sistem=GUNLUK_PROMPTU, cozucu=json_coz, deneme_sayisi=3):
+    """Gemini'den JSON cevap ister. akis_baslat'tan farkları:
     - Akış (stream) yok: JSON yarım gelirse okunamaz, o yüzden cevabın tamamını bekliyoruz.
     - response_mime_type="application/json": Gemini'ye "sadece JSON yaz" diyen ayar.
-    - Cevap bozuk JSON ise (json_coz ValueError verirse) aynı soruyu tekrar soruyoruz."""
+    - Cevap bozuksa (cozucu ValueError verirse) aynı soruyu tekrar soruyoruz.
+    sistem + cozucu: hangi prompt'la soracağımız ve cevabı hangi fonksiyonla okuyacağımız. Böylece aynı fonksiyon
+    hem günlük planı, hem antrenman günlerini, hem "plan bozuldu" planını isteyebiliyor."""
     son_hata = None
     ayarlar = types.GenerateContentConfig(
-        system_instruction=GUNLUK_PROMPTU,
+        system_instruction=sistem,
         temperature=0.4,  # daha düşük = daha tutarlı, kurallı cevap (JSON için iyi)
         response_mime_type="application/json",
     )
@@ -115,9 +118,9 @@ def json_plan_iste(mesaj, durum, deneme_sayisi=3):
             durum.write(f"⏳ {model} deneniyor (deneme {deneme + 1})...")
             try:
                 cevap = istemci.models.generate_content(model=model, contents=mesaj, config=ayarlar)
-                plan = json_coz(cevap.text)
-                durum.write(f"✅ {model} geçerli bir plan gönderdi.")
-                return plan
+                sonuc = cozucu(cevap.text)
+                durum.write(f"✅ {model} geçerli bir cevap gönderdi.")
+                return sonuc
             except ValueError as hata:  # JSON bozuk: tekrar sor
                 son_hata = hata
                 durum.write(f"⚠️ {hata} Tekrar soruluyor...")
@@ -380,6 +383,22 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
         st.divider()
         st.subheader("🗓️ Bugünü planla")
         st.caption("Bugünkü programını yaz; antrenman, öğün ve supplement saatlerini senin gününe yerleştirelim.")
+
+        # Haftalık plandaki antrenman günlerini bir kez çıkar ve hafızada tut (plan değişince yeniden çıkar).
+        # Neden? "Bugün hangi antrenman?" kararını yapay zekâ tahmin etmesin, kod sıradan seçsin.
+        if hafiza.get("gun_kaynagi") != hafiza.plan:
+            with st.status("Haftalık planındaki antrenman günleri okunuyor...", expanded=False) as durum:
+                try:
+                    hafiza.antrenman_gunleri = json_iste(antrenman_bolumu(hafiza.plan), durum,
+                                                         sistem=GUN_CIKAR_PROMPTU, cozucu=gunler_coz)
+                    durum.update(label="Antrenman günlerin hazır ✅", state="complete")
+                except Exception:
+                    hafiza.antrenman_gunleri = None  # olmazsa eski usul: yapay zekâ plandan seçer
+                    durum.update(label="Antrenman günleri okunamadı, yapay zekâ seçecek", state="error")
+            hafiza.gun_kaynagi = hafiza.plan
+            hafiza.son_index = None
+        gunler = hafiza.get("antrenman_gunleri")
+
         with st.form("gunluk_formu"):
             g1, g2, g3 = st.columns(3)
             bugun_no = dt.date.today().weekday()  # Pazartesi = 0 ... Pazar = 6
@@ -390,6 +409,12 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
             t1, t2 = st.columns(2)
             antrenman_var = t1.radio("Bugün antrenman var mı?", ["Evet", "Hayır, dinlenme günü"], horizontal=True) == "Evet"
             tempo = t2.radio("Bugün nasılsın?", TEMPOLAR, horizontal=True)
+            if gunler:
+                # Seçenekler gün numaraları (None = henüz başlamadım); ekranda adları görünsün diye format_func
+                son_index = st.selectbox(
+                    "En son hangi antrenmanı yaptın?", [None, *range(len(gunler))],
+                    index=0 if hafiza.get("son_index") is None else hafiza.son_index + 1,
+                    format_func=lambda i: "Henüz başlamadım" if i is None else f'{gunler[i]["ad"]} ({gunler[i]["odak"]})')
             gunluk_gonder = st.form_submit_button("🗓️ Günümü planla", use_container_width=True)
 
         if gunluk_gonder:
@@ -402,14 +427,18 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
                         # Supplement planlayıcısında kendi listeni oluşturduysan bugünün planı da onu kullanır
                         bugunku_supp = ([{"ad": u} for u in hafiza.benim_listem] if makrolar and hafiza.get("benim_listem")
                                         else supplementler)
+                        # Bugünün antrenmanını KOD seçiyor: en son yapılandan bir sonraki
+                        bugunku = gunler[siradaki_antrenman(gunler, son_index)] if gunler else None
                         mesaj = gunluk_mesaj_olustur(profil, makrolar, bugunku_supp, hafiza.plan, gun_adi,
-                                                     program.strip(), uyanis, yatis, antrenman_var, tempo)
-                        gunluk = json_plan_iste(mesaj, durum)
+                                                     program.strip(), uyanis, yatis, antrenman_var, tempo, bugunku)
+                        gunluk = json_iste(mesaj, durum)
                         gunluk["uyarilar"] = guvenlik_kontrolu(gunluk, bugunku_supp, yatis)
                         if sure < 7:
                             gunluk["uyarilar"].append(f"Bu düzende yaklaşık {sure:.1f} saat uyuyorsun. "
                                                       "Toparlanma için 7-9 saat hedefle.")
                         hafiza.gunluk = gunluk
+                        hafiza.gunluk_yatis, hafiza.gunluk_supp = yatis, bugunku_supp  # "plan bozuldu" için lazım
+                        hafiza.bugunku_index = gunler.index(bugunku) if bugunku else None
                         durum.update(label="Günün hazır ✅", state="complete", expanded=False)
                     except Exception as hata:
                         durum.update(label="Günlük plan oluşturulamadı", state="error")
@@ -420,16 +449,55 @@ if "profil" in hafiza:  # form en az bir kez gönderildiyse sonuçları göster
             if gunluk["ozet"]:
                 st.info(gunluk["ozet"])
             if gunluk.get("antrenman"):
-                st.caption(f'🏋️ Bugünkü antrenman: {gunluk["antrenman"]}')
+                a1, a2 = st.columns([3, 1])
+                a1.caption(f'🏋️ Bugünkü antrenman: {gunluk["antrenman"]}')
+                if hafiza.get("bugunku_index") is not None:
+                    if hafiza.get("son_index") == hafiza.bugunku_index:
+                        a2.caption("✅ Kaydedildi, sıradaki seçildi 💪")
+                    elif a2.button("✅ Antrenmanı yaptım"):
+                        hafiza.son_index = hafiza.bugunku_index  # bir dahaki planda sıradaki gün gelsin
+                        st.rerun()  # yukarıdaki form "en son yaptığın" kutusunu yeni değerle çizsin
             for uyari in gunluk["uyarilar"]:
                 st.warning(uyari)
             for madde in gunluk["akis"]:  # zaman çizelgesi: solda saat, sağda ne yapılacağı
                 with st.container(border=True):
                     c1, c2 = st.columns([1, 6])
                     c1.markdown(f'### {madde["saat"]:%H:%M}')
-                    c2.markdown(f'{TUR_SIMGELERI[madde["tur"]]} **{madde["aktivite"]}**')
+                    yeni = " 🆕" if madde.get("yeni") else ""  # "plan bozuldu" sonrası değişen maddeler
+                    c2.markdown(f'{TUR_SIMGELERI[madde["tur"]]} **{madde["aktivite"]}**{yeni}')
                     if madde["aciklama"]:
                         c2.caption(madde["aciklama"])
+            # ── Plan bozuldu mu? Günün geri kalanını şimdiden itibaren yeniden planla ──
+            st.markdown("#### 🔄 Plan bozuldu mu?")
+            with st.form("bozulma_formu"):
+                hizli = st.pills("Hızlı seç", ["🍽️ Öğün kaçırdım", "📚 Ders/iş uzadı", "❌ Ders iptal oldu",
+                                               "😴 Çok yoruldum"], selection_mode="multi")
+                b1, b2 = st.columns([3, 1])
+                ayrinti = b1.text_input("Ne oldu? (istersen ayrıntı yaz)", placeholder="Örn: öğle yemeğini kaçırdım")
+                # Türkiye 2016'dan beri yıl boyu UTC+3. Sunucu (Streamlit Cloud) UTC saatinde çalıştığı için
+                # şu anki saati Türkiye saatine çeviriyoruz; yoksa 3 saat geri görünür.
+                tr_saati = dt.datetime.now(dt.timezone(dt.timedelta(hours=3))).time().replace(second=0, microsecond=0)
+                simdi = b2.time_input("Saat", tr_saati)
+                bozuldu = st.form_submit_button("🔄 Günümü toparla", use_container_width=True)
+            if bozuldu:
+                olay = ", ".join(h.split(" ", 1)[1] for h in hizli) + (f". {ayrinti.strip()}" if ayrinti.strip() else "")
+                if not olay.strip(". "):
+                    st.warning("Ne olduğunu seç ya da yaz.")
+                else:
+                    with st.status("Günün yeniden planlanıyor... 🔄", expanded=True) as durum:
+                        try:
+                            yeni = json_iste(bozulma_mesaji(gunluk, simdi, olay, hafiza.gunluk_supp), durum,
+                                             cozucu=lambda m: json_coz(m, en_az=1))
+                            birlesik = plani_birlestir(gunluk, yeni, simdi)  # geçmiş saatler korunur
+                            birlesik["uyarilar"] = list(dict.fromkeys(  # tekrar eden uyarıları at, sırayı koru
+                                gunluk["uyarilar"] + guvenlik_kontrolu(birlesik, hafiza.gunluk_supp, hafiza.gunluk_yatis)))
+                            hafiza.gunluk = birlesik
+                            durum.update(label="Günün toparlandı ✅", state="complete", expanded=False)
+                            st.rerun()  # yeni planı yukarıda göster
+                        except Exception as hata:
+                            durum.update(label="Yeniden planlanamadı", state="error")
+                            st.error(f"Biraz sonra tekrar dene. Hata: {hata}")
+
             with st.expander("🔍 Bu planın JSON hali (kodun gördüğü veri)"):
                 st.json(kaydedilebilir(gunluk))
             st.download_button("⬇️ Günlük planı indir (JSON)",
